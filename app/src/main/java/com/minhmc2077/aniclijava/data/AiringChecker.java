@@ -1,12 +1,14 @@
 package com.minhmc2077.aniclijava.data;
 
 import android.content.Context;
+import android.os.SystemClock;
 
 import com.minhmc2077.aniclijava.App;
 import com.minhmc2077.aniclijava.model.Anime;
 import com.minhmc2077.aniclijava.model.AnimeDetail;
 import com.minhmc2077.aniclijava.model.Episode;
 import com.minhmc2077.aniclijava.model.HistoryEntry;
+import com.minhmc2077.aniclijava.net.CronetHttp;
 import com.minhmc2077.aniclijava.ui.AiringNotifications;
 import com.minhmc2077.aniclijava.util.AiringStatus;
 import com.minhmc2077.aniclijava.util.EpisodeNumbers;
@@ -27,12 +29,16 @@ import java.util.function.Consumer;
  */
 public final class AiringChecker {
     /**
-     * The alarm repeats every ten minutes. UI-triggered refreshes are throttled
-     * a little so switching tabs does not fetch the same lists repeatedly.
+     * The periodic job repeats every fifteen minutes (JobScheduler's minimum).
+     * UI-triggered refreshes are throttled a little so switching tabs does not
+     * fetch the same lists repeatedly.
      */
-    public static final long CHECK_INTERVAL_MS = 10L * 60L * 1000L;
+    public static final long CHECK_INTERVAL_MS = 15L * 60L * 1000L;
     private static final long UI_REFRESH_TTL_MS = 60L * 1000L;
     private static final long STATUS_TTL_MS = 6L * 60L * 60L * 1000L;
+    private static final long BACKGROUND_DEADLINE_MS = 8L * 60L * 1000L;
+    private static final long BACKGROUND_REQUEST_TIMEOUT_MS = 10L * 1000L;
+    private static final int MAX_TITLES_PER_RUN = 50;
     private static final AtomicBoolean RUNNING = new AtomicBoolean();
 
     private AiringChecker() {
@@ -65,8 +71,24 @@ public final class AiringChecker {
      * a worker thread.
      */
     public static Set<String> refresh(Context context) {
+        return refresh(context, Long.MAX_VALUE, 0L);
+    }
+
+    /**
+     * Bounded variant for the periodic job: shorter request timeouts and an
+     * overall deadline keep the run inside the job's execution window.
+     */
+    public static Set<String> refreshInBackground(Context context) {
+        long deadline = SystemClock.elapsedRealtime() + BACKGROUND_DEADLINE_MS;
+        return refresh(context, deadline, BACKGROUND_REQUEST_TIMEOUT_MS);
+    }
+
+    private static Set<String> refresh(Context context, long deadlineMs, long requestTimeoutMs) {
         if (!RUNNING.compareAndSet(false, true)) {
             return badges();
+        }
+        if (requestTimeoutMs > 0L) {
+            CronetHttp.setThreadTimeoutMs(requestTimeoutMs);
         }
         try {
             AiringStore airing = App.get().airing();
@@ -85,7 +107,13 @@ public final class AiringChecker {
                 }
             }
 
+            int processed = 0;
             for (Anime anime : tracked.values()) {
+                if (processed >= MAX_TITLES_PER_RUN
+                        || SystemClock.elapsedRealtime() >= deadlineMs) {
+                    break;
+                }
+                processed++;
                 boolean airingNow;
                 try {
                     airingNow = isAiringNow(airing, anime);
@@ -116,6 +144,9 @@ public final class AiringChecker {
             airing.setLastRefresh(System.currentTimeMillis());
             return badges();
         } finally {
+            if (requestTimeoutMs > 0L) {
+                CronetHttp.clearThreadTimeout();
+            }
             RUNNING.set(false);
         }
     }

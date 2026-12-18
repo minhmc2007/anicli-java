@@ -36,6 +36,8 @@ public final class CronetHttp {
 
     private static final String DEFAULT_ACCEPT =
             "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8";
+    private static final long DEFAULT_TIMEOUT_MS = 30_000L;
+    private static final ThreadLocal<Long> TIMEOUT_MS = new ThreadLocal<>();
 
     private final CronetEngine engine;
     private final Executor callbackExecutor;
@@ -61,6 +63,18 @@ public final class CronetHttp {
         public boolean isSuccessful() {
             return statusCode >= 200 && statusCode < 300;
         }
+    }
+
+    /**
+     * Overrides the timeout of requests started on this thread. The periodic
+     * background check uses a shorter one so it stays inside its job window.
+     */
+    public static void setThreadTimeoutMs(long timeoutMs) {
+        TIMEOUT_MS.set(timeoutMs);
+    }
+
+    public static void clearThreadTimeout() {
+        TIMEOUT_MS.remove();
     }
 
     public Response get(String url, Map<String, String> headers, boolean disableCache) throws IOException {
@@ -130,8 +144,10 @@ public final class CronetHttp {
                 disableCache).build();
         request.start();
 
+        Long threadTimeout = TIMEOUT_MS.get();
+        long timeoutMs = threadTimeout == null ? DEFAULT_TIMEOUT_MS : threadTimeout;
         try {
-            if (!latch.await(30, TimeUnit.SECONDS)) {
+            if (!latch.await(timeoutMs, TimeUnit.MILLISECONDS)) {
                 request.cancel();
                 throw new IOException("Request timed out (" + url + ")");
             }
