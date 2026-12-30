@@ -98,14 +98,14 @@ public final class FrameGenController
             if (width <= 0 || height <= 0 || released) {
                 return;
             }
-            rotation = ((rotation % 360) + 360) % 360;
+            int normalizedRotation = ((rotation % 360) + 360) % 360;
             if (width == videoWidth && height == videoHeight
-                    && rotation == rotationDegrees) {
+                    && normalizedRotation == rotationDegrees) {
                 return;
             }
             videoWidth = width;
             videoHeight = height;
-            rotationDegrees = rotation;
+            rotationDegrees = normalizedRotation;
             if (nativeHandle == 0L) {
                 return;
             }
