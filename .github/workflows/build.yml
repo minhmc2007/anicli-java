@@ -24,8 +24,40 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
 
+      - name: Install native build tools
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER=$(find "$SDK" -path '*/bin/sdkmanager' -type f | sort | tail -n1)
+          test -n "$SDKMANAGER"
+          yes | "$SDKMANAGER" --sdk_root="$SDK" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK" --channel=1 \
+            "ndk;31.0.16996043" "cmake;3.22.1"
+          NDK_DIR=$(dirname "$(grep -l 'Pkg.BaseRevision = 31.0.16996043' "$SDK"/ndk/*/source.properties | head -n1)")
+          test -f "$NDK_DIR/source.properties"
+          if [ "$(basename "$NDK_DIR")" != "31.0.16996043-beta1" ]; then
+            ln -sfn "$NDK_DIR" "$SDK/ndk/31.0.16996043-beta1"
+          fi
+          echo "NDK_DIR=$NDK_DIR" >> "$GITHUB_ENV"
+          sudo apt-get update
+          sudo apt-get install -y glslc
+          glslc --version
+
       - name: Build debug APKs
         run: ./gradlew :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Build native test binary
+        run: |
+          set -euo pipefail
+          CMAKE="$ANDROID_HOME/cmake/3.22.1/bin/cmake"
+          "$CMAKE" -S app/src/main/cpp -B dist/native-tests \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_DIR/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 \
+            -DCMAKE_BUILD_TYPE=Release -DGLSLC=/usr/bin/glslc
+          "$CMAKE" --build dist/native-tests --target anicli_fg_tests --parallel
+          TEST_BIN=$(find dist/native-tests -type f -name anicli_fg_tests | head -n1)
+          test -n "$TEST_BIN"
+          cp "$TEST_BIN" dist/anicli_fg_tests-arm64-v8a
 
       - name: Prepare debug APKs
         run: |
@@ -35,6 +67,13 @@ jobs:
             test -f "$src"
             cp "$src" "dist/debug/anicli-java-debug-${abi}.apk"
           done
+
+      - name: Upload native test binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: anicli-fg-tests-arm64-v8a
+          path: dist/anicli_fg_tests-arm64-v8a
+          if-no-files-found: error
 
       - name: Upload universal debug APK
         uses: actions/upload-artifact@v7

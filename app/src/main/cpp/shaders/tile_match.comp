@@ -1,0 +1,109 @@
+#version 450
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D lumaPrev;
+layout(set = 0, binding = 1) uniform sampler2D lumaNext;
+layout(set = 0, binding = 2) uniform sampler2D edgePrev;
+layout(set = 0, binding = 3) uniform sampler2D edgeNext;
+layout(set = 0, binding = 4, rg16f) uniform writeonly image2D outFlow;
+
+layout(push_constant) uniform PC {
+    ivec2 size;
+    ivec2 size2;
+    vec4 rect;
+    float timestep;
+    float confidenceThreshold;
+    float maxSearchRange;
+    int flags;
+    float rotation;
+    float pixelAspect;
+    ivec2 pad;
+} pc;
+
+const int TILE = 32;
+const int STEP = 4;
+const int SAMPLES = 4;
+const int SAMPLE_COUNT = SAMPLES * SAMPLES;
+
+bool inBounds(ivec2 p) {
+    return p.x >= 0 && p.y >= 0 && p.x < pc.size.x && p.y < pc.size.y;
+}
+
+float fetchLuma(sampler2D tex, ivec2 p) {
+    return inBounds(p) ? texelFetch(tex, p, 0).r : 1.0;
+}
+
+float fetchEdge(sampler2D tex, ivec2 p) {
+    return inBounds(p) ? texelFetch(tex, p, 0).r : 1.0;
+}
+
+void main() {
+    ivec2 tile = ivec2(gl_GlobalInvocationID.xy) * TILE;
+    if (tile.x >= pc.size.x || tile.y >= pc.size.y) {
+        return;
+    }
+    int range = int(pc.maxSearchRange);
+    if (range < STEP) {
+        range = STEP;
+    }
+    if (range > 24) {
+        range = 24;
+    }
+    int coarse_range = (range / STEP) * STEP;
+    float step_px = float(TILE) / float(SAMPLES);
+
+    float prev_luma[SAMPLE_COUNT];
+    float prev_edge[SAMPLE_COUNT];
+    ivec2 sample_pos[SAMPLE_COUNT];
+    bool sample_valid[SAMPLE_COUNT];
+    int valid_count = 0;
+    for (int sy = 0; sy < SAMPLES; ++sy) {
+        for (int sx = 0; sx < SAMPLES; ++sx) {
+            int index = sy * SAMPLES + sx;
+            ivec2 p = tile + ivec2(int((float(sx) + 0.5) * step_px),
+                                   int((float(sy) + 0.5) * step_px));
+            sample_pos[index] = p;
+            sample_valid[index] = inBounds(p);
+            if (sample_valid[index]) {
+                prev_luma[index] = fetchLuma(lumaPrev, p);
+                prev_edge[index] = fetchEdge(edgePrev, p);
+                ++valid_count;
+            } else {
+                prev_luma[index] = 1.0;
+                prev_edge[index] = 1.0;
+            }
+        }
+    }
+
+    float best_cost = 1e30;
+    ivec2 best_offset = ivec2(0);
+    for (int oy = -coarse_range; oy <= coarse_range; oy += STEP) {
+        for (int ox = -coarse_range; ox <= coarse_range; ox += STEP) {
+            float cost = 0.0;
+            ivec2 offset = ivec2(ox, oy);
+            for (int i = 0; i < SAMPLE_COUNT; ++i) {
+                if (!sample_valid[i]) {
+                    continue;
+                }
+                ivec2 q = sample_pos[i] + offset;
+                float ln = fetchLuma(lumaNext, q);
+                float en = fetchEdge(edgeNext, q);
+                cost += abs(prev_luma[i] - ln) + 0.5 * abs(prev_edge[i] - en);
+            }
+            if (valid_count > 0 && cost < best_cost) {
+                best_cost = cost;
+                best_offset = offset;
+            }
+        }
+    }
+
+    for (int y = 0; y < TILE; ++y) {
+        for (int x = 0; x < TILE; ++x) {
+            ivec2 p = tile + ivec2(x, y);
+            if (!inBounds(p)) {
+                continue;
+            }
+            imageStore(outFlow, p, vec4(float(best_offset.x), float(best_offset.y), 0.0, 1.0));
+        }
+    }
+}

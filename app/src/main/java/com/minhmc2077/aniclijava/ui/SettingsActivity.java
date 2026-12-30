@@ -549,26 +549,9 @@ public final class SettingsActivity extends BaseActivity {
         fpsValue.setText(getString(R.string.settings_frame_gen_fps_value,
                 Settings.frameGenTargetFps(this)));
         frameGenSwitch.setChecked(enabled);
-        frameGenSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
-            if (isChecked) {
-                confirmFrameGenEnable(frameGenSwitch, fpsRow);
-            } else {
-                applyFrameGenEnabled(false, fpsRow);
-            }
-        });
+        frameGenSwitch.setOnCheckedChangeListener((buttonView, isChecked) ->
+                applyFrameGenEnabled(isChecked, fpsRow));
         fpsRow.setOnClickListener(v -> pickFrameGenFps(fpsValue));
-    }
-
-    private void confirmFrameGenEnable(SwitchCompat frameGenSwitch, View fpsRow) {
-        new MaterialAlertDialogBuilder(this)
-                .setTitle(R.string.settings_frame_gen_warning_title)
-                .setMessage(R.string.settings_frame_gen_warning_message)
-                .setPositiveButton(R.string.settings_frame_gen_warning_confirm,
-                        (dialog, which) -> applyFrameGenEnabled(true, fpsRow))
-                .setNegativeButton(android.R.string.cancel,
-                        (dialog, which) -> frameGenSwitch.setChecked(false))
-                .setOnCancelListener(dialog -> frameGenSwitch.setChecked(false))
-                .show();
     }
 
     private void applyFrameGenEnabled(boolean enabled, View fpsRow) {
@@ -582,23 +565,7 @@ public final class SettingsActivity extends BaseActivity {
                 .setItems(new CharSequence[]{
                         getString(R.string.settings_frame_gen_fps_60),
                         getString(R.string.settings_frame_gen_fps_120)
-                }, (dialog, which) -> {
-                    if (which == 0) {
-                        applyFrameGenFps(fpsValue, 60);
-                    } else {
-                        confirmFrameGenFps120(fpsValue);
-                    }
-                })
-                .show();
-    }
-
-    private void confirmFrameGenFps120(TextView fpsValue) {
-        new MaterialAlertDialogBuilder(this)
-                .setTitle(R.string.settings_frame_gen_fps_120_title)
-                .setMessage(R.string.settings_frame_gen_fps_120_message)
-                .setPositiveButton(R.string.settings_frame_gen_fps_120_confirm,
-                        (dialog, which) -> applyFrameGenFps(fpsValue, 120))
-                .setNegativeButton(android.R.string.cancel, null)
+                }, (dialog, which) -> applyFrameGenFps(fpsValue, which == 0 ? 60 : 120))
                 .show();
     }
 

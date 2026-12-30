@@ -1,0 +1,78 @@
+#version 450
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D lumaPrev;
+layout(set = 0, binding = 1) uniform sampler2D lumaNext;
+layout(std430, set = 0, binding = 2) buffer GlobalMotion {
+    vec2 motion;
+    uint valid;
+    uint pad;
+} gm;
+
+layout(push_constant) uniform PC {
+    ivec2 size;
+    ivec2 size2;
+    vec4 rect;
+    float timestep;
+    float confidenceThreshold;
+    float maxSearchRange;
+    int flags;
+    float rotation;
+    float pixelAspect;
+    ivec2 pad;
+} pc;
+
+float sampleLuma(sampler2D tex, ivec2 p) {
+    if (p.x < 0 || p.y < 0 || p.x >= pc.size.x || p.y >= pc.size.y) {
+        return 1.0;
+    }
+    return texelFetch(tex, p, 0).r;
+}
+
+float offsetCost(ivec2 offset) {
+    float cost = 0.0;
+    const int grid = 8;
+    for (int gy = 0; gy < grid; ++gy) {
+        int py = clamp((gy * pc.size.y) / grid, 0, pc.size.y - 1);
+        for (int gx = 0; gx < grid; ++gx) {
+            int px = clamp((gx * pc.size.x) / grid, 0, pc.size.x - 1);
+            ivec2 p = ivec2(px, py);
+            cost += abs(sampleLuma(lumaPrev, p) - sampleLuma(lumaNext, p + offset));
+        }
+    }
+    return cost;
+}
+
+void main() {
+    int range = max(int(pc.maxSearchRange), 2);
+    int step = max(range / 4, 1);
+    float best_cost = 1e30;
+    ivec2 best_offset = ivec2(0);
+
+    for (int oy = -range; oy <= range; oy += step) {
+        for (int ox = -range; ox <= range; ox += step) {
+            float cost = offsetCost(ivec2(ox, oy));
+            if (cost < best_cost) {
+                best_cost = cost;
+                best_offset = ivec2(ox, oy);
+            }
+        }
+    }
+    // Refine locally around the coarse winner.
+    ivec2 center = best_offset;
+    for (int oy = -2; oy <= 2; ++oy) {
+        for (int ox = -2; ox <= 2; ++ox) {
+            ivec2 candidate = center + ivec2(ox, oy);
+            if (abs(candidate.x) > range || abs(candidate.y) > range) {
+                continue;
+            }
+            float cost = offsetCost(candidate);
+            if (cost < best_cost) {
+                best_cost = cost;
+                best_offset = candidate;
+            }
+        }
+    }
+    gm.motion = vec2(float(best_offset.x), float(best_offset.y));
+    gm.valid = 1u;
+}

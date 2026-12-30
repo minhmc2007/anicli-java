@@ -1,0 +1,95 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D prevTex;
+layout(set = 0, binding = 1) uniform sampler2D nextTex;
+layout(set = 0, binding = 2) uniform sampler2D flowForward;
+layout(set = 0, binding = 3) uniform sampler2D flowBackward;
+layout(set = 0, binding = 4) uniform sampler2D confidenceTex;
+layout(set = 0, binding = 5) uniform sampler2D occlusionTex;
+layout(set = 0, binding = 6, rgba8) uniform writeonly image2D outImage;
+
+layout(push_constant) uniform PC {
+    ivec2 size;
+    ivec2 pad0;
+    vec4 rect;
+    float timestep;
+    float confidenceThreshold;
+    float maxSearchRange;
+    int flags;
+    float rotation;
+    float pixelAspect;
+    ivec2 pad1;
+} pc;
+
+vec4 sampleSource(sampler2D tex, vec2 uv) {
+    vec2 lo = vec2(0.5) / vec2(pc.size);
+    vec2 hi = vec2(1.0) - lo;
+    vec2 clamped = clamp(uv, lo, hi);
+    vec2 rmin = pc.rect.xy;
+    vec2 rmax = pc.rect.xy + pc.rect.zw;
+    // rect is in full-frame normalized coordinates.
+    vec2 srcUv = clamp(clamped, rmin + lo * pc.rect.zw, rmax - lo * pc.rect.zw);
+    return textureLod(tex, srcUv, 0.0);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.size.x || p.y >= pc.size.y) {
+        return;
+    }
+    vec2 uv = (vec2(p) + 0.5) / vec2(pc.size);
+    float t = clamp(pc.timestep, 0.0, 1.0);
+
+    // Cuts and static holds never synthesize motion between distinct content.
+    if ((pc.flags & 1) != 0) {
+        vec4 src = (t <= 0.5) ? sampleSource(prevTex, uv) : sampleSource(nextTex, uv);
+        imageStore(outImage, p, vec4(src.rgb, 1.0));
+        return;
+    }
+    if ((pc.flags & 2) != 0) {
+        vec4 src = sampleSource(prevTex, uv);
+        imageStore(outImage, p, vec4(src.rgb, 1.0));
+        return;
+    }
+
+    vec2 f = textureLod(flowForward, uv, 0.0).rg;
+    vec2 b = textureLod(flowBackward, uv, 0.0).rg;
+    float conf = textureLod(confidenceTex, uv, 0.0).r;
+    float occ = textureLod(occlusionTex, uv, 0.0).r;
+
+    vec2 motion_size = vec2(float(max(pc.pad0.x, 1)), float(max(pc.pad0.y, 1)));
+    vec2 uv_prev = uv - f * t / motion_size;
+    vec2 uv_next = uv + b * (1.0 - t) / motion_size;
+
+    vec4 c_prev = sampleSource(prevTex, uv_prev);
+    vec4 c_next = sampleSource(nextTex, uv_next);
+
+    float thresh = clamp(pc.confidenceThreshold, 0.0, 0.99);
+    if (occ > 0.5 || conf < thresh) {
+        // Hard selection at occlusions/disagreements: no ghosted cross-fade.
+        vec4 selected = (t <= 0.5) ? sampleSource(prevTex, uv) : sampleSource(nextTex, uv);
+        imageStore(outImage, p, vec4(selected.rgb, 1.0));
+        return;
+    }
+
+    // When the warped sources disagree, blending creates ghosted edges.
+    // Keep crisp anime line art by selecting the nearest source instead.
+    vec3 chroma_diff = abs(c_prev.rgb - c_next.rgb);
+    float diff = max(chroma_diff.r, max(chroma_diff.g, chroma_diff.b));
+    float agree = 1.0 - smoothstep(0.04, 0.14, diff);
+    float conf_w = clamp((conf - thresh) / max(1.0 - thresh, 0.001), 0.0, 1.0);
+    float blend = agree * conf_w;
+    if (blend < 0.05) {
+        vec4 selected = (t <= 0.5) ? sampleSource(prevTex, uv) : sampleSource(nextTex, uv);
+        imageStore(outImage, p, vec4(selected.rgb, 1.0));
+        return;
+    }
+
+    // Confidence-weighted blend, biased towards the temporally nearest source
+    // to keep anime line art and flat fills crisp.
+    float w_next = smoothstep(0.0, 1.0, t);
+    w_next = mix(w_next, step(0.5, t), (1.0 - blend) * 0.6);
+    vec4 result = mix(c_prev, c_next, w_next);
+    imageStore(outImage, p, vec4(result.rgb, 1.0));
+}
