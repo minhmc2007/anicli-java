@@ -74,13 +74,12 @@ Status OutputSwapchain::createSwapchain(uint32_t width, uint32_t height) {
     if (result != VK_SUCCESS) {
         return VulkanContext::mapVulkanResult(result);
     }
-    if (caps.currentExtent.width != 0xFFFFFFFFu && caps.currentExtent.width > 0) {
-        width = caps.currentExtent.width;
-        height = caps.currentExtent.height;
-    } else {
-        width = std::clamp(width, caps.minImageExtent.width, caps.maxImageExtent.width);
-        height = std::clamp(height, caps.minImageExtent.height, caps.maxImageExtent.height);
-    }
+    // Use the explicit SurfaceView size from the caller. Android's
+    // currentExtent reflects NATIVE_WINDOW_DEFAULT_WIDTH/HEIGHT, which is
+    // only updated after a buffer is queued and can remain stale at the old
+    // surface size immediately after a resize.
+    width = std::clamp(width, caps.minImageExtent.width, caps.maxImageExtent.width);
+    height = std::clamp(height, caps.minImageExtent.height, caps.maxImageExtent.height);
     width = std::max(width, 1u);
     height = std::max(height, 1u);
 
