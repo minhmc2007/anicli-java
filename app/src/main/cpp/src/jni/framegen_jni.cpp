@@ -131,8 +131,8 @@ Java_com_minhmc2077_aniclijava_framegen_FrameGenNative_nativeSetGeometry(
     geometry.visible_rect = {0, 0, geometry.coded_width, geometry.coded_height};
     geometry.pixel_aspect_ratio = {1, 1};
     geometry.rotation_degrees = static_cast<uint32_t>(((rotation_degrees % 360) + 360) % 360);
-    geometry.surface_width = geometry.coded_width;
-    geometry.surface_height = geometry.coded_height;
+    geometry.surface_width = 0;
+    geometry.surface_height = 0;
     const int status = statusToInt(handle->engine->setGeometry(geometry));
     if (status != 0) {
         __android_log_print(ANDROID_LOG_WARN, kTag, "setGeometry %dx%d rot=%d failed: %s",
@@ -142,6 +142,22 @@ Java_com_minhmc2077_aniclijava_framegen_FrameGenNative_nativeSetGeometry(
     return status;
 }
 
+extern "C" JNIEXPORT jint JNICALL
+Java_com_minhmc2077_aniclijava_framegen_FrameGenNative_nativeSetSurfaceSize(
+        JNIEnv*, jclass, jlong handle_ptr, jint width, jint height) {
+    auto* handle = reinterpret_cast<NativeHandle*>(handle_ptr);
+    if (handle == nullptr || !handle->engine || width <= 0 || height <= 0) {
+        return statusToInt(anicli::fg::Status::ERR_INVALID_ARGUMENT);
+    }
+    const int status = statusToInt(handle->engine->setSurfaceSize(
+            static_cast<uint32_t>(width), static_cast<uint32_t>(height)));
+    if (status != 0) {
+        __android_log_print(ANDROID_LOG_WARN, kTag, "setSurfaceSize %dx%d failed: %s",
+                            width, height,
+                            anicli::fg::statusName(static_cast<anicli::fg::Status>(status)));
+    }
+    return status;
+}
 extern "C" JNIEXPORT jint JNICALL
 Java_com_minhmc2077_aniclijava_framegen_FrameGenNative_nativeSubmitFrame(
         JNIEnv* env, jclass, jlong handle_ptr, jobject hardware_buffer,

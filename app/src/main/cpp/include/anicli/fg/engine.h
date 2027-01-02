@@ -14,6 +14,7 @@ public:
     virtual Status initialize(const OutputSurface& surface,
                               const InterpolationConfig& config) = 0;
     virtual Status setGeometry(const VideoGeometry& geometry) = 0;
+    virtual Status setSurfaceSize(uint32_t width, uint32_t height) = 0;
     virtual Status setTargetFps(int fps) = 0;
     virtual SubmitResult submitFrame(const SourceBuffer& buffer, const FrameTiming& timing) = 0;
     virtual Status render(int64_t displayTimeNs) = 0;

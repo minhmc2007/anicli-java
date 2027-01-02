@@ -22,6 +22,8 @@ public final class FrameGenNative {
 
     public static native int nativeSetGeometry(long handle, int width, int height, int rotationDegrees);
 
+    public static native int nativeSetSurfaceSize(long handle, int width, int height);
+
     public static native int nativeSubmitFrame(
             long handle, HardwareBuffer buffer, long presentationTimeNs, long releaseTimeNs);
 

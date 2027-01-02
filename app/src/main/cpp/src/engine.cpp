@@ -124,6 +124,8 @@ public:
             state_ = PlaybackState::Failed;
             return status;
         }
+        surface_width_ = swapchain_.width();
+        surface_height_ = swapchain_.height();
         status = importer_.initialize(&context_);
         if (status != Status::OK) {
             swapchain_.shutdown();
@@ -212,6 +214,30 @@ public:
         return applyGeometryLocked(normalized, true);
     }
 
+    Status setSurfaceSize(uint32_t width, uint32_t height) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (width == 0 || height == 0) {
+            return Status::ERR_INVALID_ARGUMENT;
+        }
+        if (state_ == PlaybackState::Released || state_ == PlaybackState::Failed) {
+            return Status::ERR_INVALID_STATE;
+        }
+        if (surface_width_ == width && surface_height_ == height &&
+            swapchain_.width() == width && swapchain_.height() == height) {
+            return Status::OK;
+        }
+        waitForGpuLocked();
+        Status status = swapchain_.recreate(width, height);
+        if (status != Status::OK) {
+            state_ = PlaybackState::Failed;
+            return status;
+        }
+        surface_width_ = swapchain_.width();
+        surface_height_ = swapchain_.height();
+        geometry_.surface_width = surface_width_;
+        geometry_.surface_height = surface_height_;
+        return Status::OK;
+    }
     Status setTargetFps(int fps) override {
         std::lock_guard<std::mutex> lock(mutex_);
         if (state_ == PlaybackState::Released) {
@@ -476,6 +502,8 @@ private:
                 state_ = PlaybackState::Failed;
                 return status;
             }
+            geometry_.surface_width = swapchain_.width();
+            geometry_.surface_height = swapchain_.height();
             surface_width_ = geometry_.surface_width;
             surface_height_ = geometry_.surface_height;
         }

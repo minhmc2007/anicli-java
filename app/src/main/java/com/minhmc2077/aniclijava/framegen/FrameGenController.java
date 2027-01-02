@@ -45,6 +45,8 @@ public final class FrameGenController
     private int targetFps = 60;
     private int videoWidth = 0;
     private int videoHeight = 0;
+    private int surfaceWidth = 0;
+    private int surfaceHeight = 0;
     private int rotationDegrees = 0;
     private boolean started = false;
     private boolean released = false;
@@ -179,7 +181,10 @@ public final class FrameGenController
         }
         int width = videoWidth > 0 ? videoWidth : fallbackWidth();
         int height = videoHeight > 0 ? videoHeight : fallbackHeight();
-        long handle = FrameGenNative.nativeCreate(outputSurface, width, height, targetFps);
+        int outputWidth = surfaceWidth > 0 ? surfaceWidth : fallbackWidth();
+        int outputHeight = surfaceHeight > 0 ? surfaceHeight : fallbackHeight();
+        long handle = FrameGenNative.nativeCreate(
+                outputSurface, outputWidth, outputHeight, targetFps);
         if (handle == 0L) {
             reportFailure("Vulkan frame generation initialization failed");
             return;
@@ -389,7 +394,17 @@ public final class FrameGenController
     @Override
     public void surfaceChanged(@NonNull SurfaceHolder surfaceHolder, int format, int width,
                                int height) {
-        // Geometry arrives from PlayerActivity's onVideoSizeChanged.
+        if (width <= 0 || height <= 0) {
+            return;
+        }
+        surfaceWidth = width;
+        surfaceHeight = height;
+        if (nativeHandle != 0L) {
+            int status = FrameGenNative.nativeSetSurfaceSize(nativeHandle, width, height);
+            if (status != 0) {
+                reportFailure("surface size update failed: " + status);
+            }
+        }
     }
 
     @Override

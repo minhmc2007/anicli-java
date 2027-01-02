@@ -241,15 +241,52 @@ Status OutputSwapchain::present(VkImage source_image, uint32_t source_width,
                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
                          &dst_barrier);
 
+    VkClearColorValue black{};
+    black.float32[3] = 1.0f;
+    VkImageSubresourceRange clear_range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdClearColorImage(command_buffer_, images_[image_index],
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &clear_range);
+    VkImageMemoryBarrier clear_barrier{};
+    clear_barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    clear_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    clear_barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    clear_barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    clear_barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    clear_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    clear_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    clear_barrier.image = images_[image_index];
+    clear_barrier.subresourceRange = clear_range;
+    vkCmdPipelineBarrier(command_buffer_, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                         &clear_barrier);
+
+    int32_t dst_x0 = 0;
+    int32_t dst_y0 = 0;
+    int32_t dst_x1 = static_cast<int32_t>(width_);
+    int32_t dst_y1 = static_cast<int32_t>(height_);
+    if (static_cast<uint64_t>(source_width) * height_ >
+        static_cast<uint64_t>(width_) * source_height) {
+        uint32_t fit_height = static_cast<uint32_t>(
+                static_cast<uint64_t>(width_) * source_height / source_width);
+        fit_height = std::clamp(fit_height, 1u, height_);
+        dst_y0 = static_cast<int32_t>((height_ - fit_height) / 2);
+        dst_y1 = dst_y0 + static_cast<int32_t>(fit_height);
+    } else if (static_cast<uint64_t>(source_width) * height_ <
+               static_cast<uint64_t>(width_) * source_height) {
+        uint32_t fit_width = static_cast<uint32_t>(
+                static_cast<uint64_t>(height_) * source_width / source_height);
+        fit_width = std::clamp(fit_width, 1u, width_);
+        dst_x0 = static_cast<int32_t>((width_ - fit_width) / 2);
+        dst_x1 = dst_x0 + static_cast<int32_t>(fit_width);
+    }
     VkImageBlit blit{};
     blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     blit.srcOffsets[0] = {0, 0, 0};
     blit.srcOffsets[1] = {static_cast<int32_t>(source_width),
                           static_cast<int32_t>(source_height), 1};
     blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    blit.dstOffsets[0] = {0, 0, 0};
-    blit.dstOffsets[1] = {static_cast<int32_t>(width_),
-                          static_cast<int32_t>(height_), 1};
+    blit.dstOffsets[0] = {dst_x0, dst_y0, 0};
+    blit.dstOffsets[1] = {dst_x1, dst_y1, 1};
     vkCmdBlitImage(command_buffer_, source_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                    images_[image_index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
                    VK_FILTER_LINEAR);
