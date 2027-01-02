@@ -41,7 +41,7 @@ private:
     int64_t pending_[4]{};
     int pending_count_ = 0;
     int total_samples_ = 0;
-    int bad_samples_ = 0;
+    int consecutive_bad_ = 0;
     float estimate_fps_ = 0.0f;
     int64_t period_ns_ = 0;
     bool have_last_ = false;

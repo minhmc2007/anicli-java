@@ -85,6 +85,29 @@ int runTimingTests() {
         }
         CHECK_TRUE(last == FrameRateDecision::BypassNon24);
     }
+    // A single dropped/stalled frame does not bypass a 24 fps source.
+    {
+        SourceFpsGate gate(config);
+        gate.addTimestamp(0);
+        gate.addTimestamp(k24Period);
+        gate.addTimestamp(2 * k24Period);
+        CHECK_TRUE(gate.addTimestamp(2 * k24Period + 100'000'000LL) ==
+                   FrameRateDecision::Pending);
+        gate.addTimestamp(2 * k24Period + 100'000'000LL + k24Period);
+        gate.addTimestamp(2 * k24Period + 100'000'000LL + 2 * k24Period);
+        gate.addTimestamp(2 * k24Period + 100'000'000LL + 3 * k24Period);
+        CHECK_TRUE(gate.addTimestamp(2 * k24Period + 100'000'000LL + 4 * k24Period) ==
+                   FrameRateDecision::Accepted24);
+        CHECK_TRUE(!gate.bypassed());
+    }
+    // Two consecutive short intervals bypass (e.g. 60 fps input).
+    {
+        SourceFpsGate gate(config);
+        gate.addTimestamp(0);
+        CHECK_TRUE(gate.addTimestamp(16'666'667) == FrameRateDecision::Pending);
+        CHECK_TRUE(gate.addTimestamp(33'333'334) == FrameRateDecision::BypassNon24);
+        CHECK_TRUE(gate.bypassed());
+    }
     // Seek/discontinuity resets gate and accepts new stable 24 fps segment.
     {
         SourceFpsGate gate(config);

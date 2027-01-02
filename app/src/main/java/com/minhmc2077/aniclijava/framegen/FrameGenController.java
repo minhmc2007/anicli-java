@@ -7,6 +7,7 @@ import android.media.ImageReader;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.Log;
 import android.view.Choreographer;
 import android.view.Surface;
 import android.view.SurfaceHolder;
@@ -54,6 +55,7 @@ public final class FrameGenController
 
     private volatile long lastMetaPtsUs = Long.MIN_VALUE;
     private volatile long lastMetaReleaseNs = 0L;
+    private int inputLogCount = 0;
 
     public FrameGenController(SurfaceView view, Listener listener) {
         this.view = view;
@@ -106,6 +108,8 @@ public final class FrameGenController
             videoWidth = width;
             videoHeight = height;
             rotationDegrees = normalizedRotation;
+            Log.i("FrameGen", "video size " + videoWidth + "x" + videoHeight
+                    + " rotation=" + rotationDegrees);
             if (nativeHandle == 0L) {
                 return;
             }
@@ -113,10 +117,6 @@ public final class FrameGenController
                     nativeHandle, videoWidth, videoHeight, rotationDegrees);
             if (status != 0) {
                 reportFailure("geometry update failed: " + status);
-                return;
-            }
-            if (reader != null && started && !paused && surfaceReady) {
-                recreateReader(videoWidth, videoHeight);
             }
         });
     }
@@ -222,10 +222,10 @@ public final class FrameGenController
                 long usage = HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE
                         | HardwareBuffer.USAGE_GPU_COLOR_OUTPUT;
                 newReader = ImageReader.newInstance(
-                        width, height, ImageFormat.PRIVATE, 3, usage);
+                        width, height, ImageFormat.PRIVATE, 6, usage);
             } else {
                 newReader = ImageReader.newInstance(
-                        width, height, ImageFormat.PRIVATE, 3);
+                        width, height, ImageFormat.PRIVATE, 6);
             }
             newReader.setOnImageAvailableListener(this, mainHandler);
             reader = newReader;
@@ -234,19 +234,6 @@ public final class FrameGenController
         } catch (Throwable t) {
             reportBypass("ImageReader PRIVATE surface unavailable: " + t.getMessage());
             return false;
-        }
-    }
-
-    private void recreateReader(int width, int height) {
-        ImageReader old = reader;
-        if (old != null) {
-            old.setOnImageAvailableListener(null, null);
-        }
-        if (!createReader(width, height)) {
-            return;
-        }
-        if (old != null) {
-            old.close();
         }
     }
 
@@ -297,9 +284,11 @@ public final class FrameGenController
             return;
         }
         Image image = null;
+        HardwareBuffer buffer = null;
         try {
             while ((image = imageReader.acquireNextImage()) != null) {
-                long ptsNs = image.getTimestamp();
+                long rawPts = image.getTimestamp();
+                long ptsNs = rawPts;
                 long now = System.nanoTime();
                 if (ptsNs <= 0) {
                     ptsNs = now;
@@ -311,7 +300,7 @@ public final class FrameGenController
                         && Math.abs(ptsNs / 1000L - metaPts) <= 2000L) {
                     releaseNs = metaRelease;
                 }
-                HardwareBuffer buffer = image.getHardwareBuffer();
+                buffer = image.getHardwareBuffer();
                 if (buffer == null) {
                     image.close();
                     image = null;
@@ -319,6 +308,14 @@ public final class FrameGenController
                 }
                 int status = FrameGenNative.nativeSubmitFrame(
                         nativeHandle, buffer, ptsNs, releaseNs);
+                if (inputLogCount < 24) {
+                    inputLogCount++;
+                    Log.d("FrameGen", "frame rawPts=" + rawPts + " pts=" + ptsNs
+                            + " metaPtsUs=" + metaPts + " releaseNs=" + releaseNs
+                            + " status=" + status);
+                }
+                buffer.close();
+                buffer = null;
                 image.close();
                 image = null;
                 if (status == 1) {
@@ -330,6 +327,13 @@ public final class FrameGenController
                 }
             }
         } catch (Throwable t) {
+            if (buffer != null) {
+                try {
+                    buffer.close();
+                } catch (Throwable ignored) {
+                    // Already closed.
+                }
+            }
             if (image != null) {
                 try {
                     image.close();

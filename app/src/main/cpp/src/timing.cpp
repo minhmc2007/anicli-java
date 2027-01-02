@@ -29,7 +29,7 @@ void SourceFpsGate::reset() {
     last_pts_ns_ = 0;
     pending_count_ = 0;
     total_samples_ = 0;
-    bad_samples_ = 0;
+    consecutive_bad_ = 0;
     estimate_fps_ = 0.0f;
     period_ns_ = 0;
     have_last_ = false;
@@ -61,20 +61,23 @@ FrameRateDecision SourceFpsGate::addTimestamp(int64_t pts_ns) {
         last_pts_ns_ = pts_ns;
         pending_count_ = 0;
         total_samples_ = 0;
-        bad_samples_ = 0;
+        consecutive_bad_ = 0;
         return FrameRateDecision::Discontinuity;
     }
     last_pts_ns_ = pts_ns;
 
-    // Ignore implausibly short/long intervals when averaging, but count them as unstable.
+    // Ignore implausibly short/long intervals when averaging. A single dropped or
+    // stalled frame is tolerated; consecutive implausible intervals indicate a
+    // non-24 fps source (for example 60 fps or 12 fps).
     if (delta < 20'000'000LL || delta > 80'000'000LL) {
-        ++bad_samples_;
-        if (bad_samples_ >= 2) {
+        ++consecutive_bad_;
+        if (consecutive_bad_ >= 2) {
             bypassed_ = true;
             return FrameRateDecision::BypassNon24;
         }
         return FrameRateDecision::Pending;
     }
+    consecutive_bad_ = 0;
 
     if (pending_count_ < 4) {
         pending_[pending_count_++] = delta;
