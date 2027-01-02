@@ -1,0 +1,52 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D flowForward;
+layout(set = 0, binding = 1) uniform sampler2D flowBackward;
+layout(set = 0, binding = 2, r16f) uniform writeonly image2D outConfidence;
+layout(set = 0, binding = 3, r8) uniform writeonly image2D outOcclusion;
+
+layout(push_constant) uniform PC {
+    ivec2 size;
+    ivec2 pad0;
+    vec4 rect;
+    float timestep;
+    float confidenceThreshold;
+    float maxSearchRange;
+    int flags;
+    float rotation;
+    float pixelAspect;
+    ivec2 pad1;
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.size.x || p.y >= pc.size.y) {
+        return;
+    }
+    vec2 uv = (vec2(p) + 0.5) / vec2(pc.size);
+    vec2 f = textureLod(flowForward, uv, 0.0).rg;
+    vec2 b = textureLod(flowBackward, uv, 0.0).rg;
+
+    vec2 f_uv = uv + f / vec2(pc.size);
+    f_uv = clamp(f_uv, vec2(0.5) / vec2(pc.size), vec2(1.0) - vec2(0.5) / vec2(pc.size));
+    vec2 b_at_f = textureLod(flowBackward, f_uv, 0.0).rg;
+
+    vec2 b_uv = uv + b / vec2(pc.size);
+    b_uv = clamp(b_uv, vec2(0.5) / vec2(pc.size), vec2(1.0) - vec2(0.5) / vec2(pc.size));
+    vec2 f_at_b = textureLod(flowForward, b_uv, 0.0).rg;
+
+    float err_f = length(f + b_at_f);
+    float err_b = length(b + f_at_b);
+    float err = max(err_f, err_b);
+    float range = max(pc.maxSearchRange, 4.0);
+    float conf = clamp(1.0 / (1.0 + err * 0.75), 0.0, 1.0);
+    float occ = clamp(err / max(2.0, range * 0.25), 0.0, 1.0);
+    // Large displacement beyond range is low-confidence and occluded.
+    if (length(f) >= range - 0.5 || length(b) >= range - 0.5) {
+        conf *= 0.35;
+        occ = max(occ, 0.75);
+    }
+    imageStore(outConfidence, p, vec4(conf, 0.0, 0.0, 1.0));
+    imageStore(outOcclusion, p, vec4(occ, 0.0, 0.0, 1.0));
+}

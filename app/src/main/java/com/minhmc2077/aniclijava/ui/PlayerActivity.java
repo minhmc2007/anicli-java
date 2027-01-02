@@ -2,6 +2,7 @@ package com.minhmc2077.aniclijava.ui;
 
 import android.content.Context;
 import android.content.Intent;
+import android.media.MediaFormat;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
@@ -44,6 +45,7 @@ import androidx.media3.exoplayer.offline.Download;
 import androidx.media3.exoplayer.offline.DownloadManager;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.source.MediaSource;
+import androidx.media3.exoplayer.video.VideoFrameMetadataListener;
 import androidx.media3.ui.AspectRatioFrameLayout;
 import androidx.media3.ui.PlayerView;
 
@@ -385,7 +387,8 @@ public final class PlayerActivity extends BaseActivity {
                             * videoSize.width / videoSize.height);
                 }
                 if (frameGen != null && videoSize.width > 0 && videoSize.height > 0) {
-                    frameGen.setVideoSize(videoSize.width, videoSize.height);
+                    frameGen.setVideoSize(videoSize.width, videoSize.height,
+                            videoSize.unappliedRotationDegrees);
                 }
             }
 
@@ -434,6 +437,23 @@ public final class PlayerActivity extends BaseActivity {
                 Log.w("PlayerActivity", "frame gen: " + reason);
                 playDirect();
             }
+
+            @Override
+            public void onBypass(@NonNull String reason) {
+                Log.i("PlayerActivity", "frame gen bypass: " + reason);
+                playDirect();
+            }
+        });
+        player.setVideoFrameMetadataListener(new VideoFrameMetadataListener() {
+            @Override
+            public void onVideoFrameAboutToBeRendered(long presentationTimeUs, long releaseTimeNs,
+                                                      @NonNull Format format,
+                                                      @Nullable MediaFormat mediaFormat) {
+                FrameGenController controller = frameGen;
+                if (controller != null) {
+                    controller.onFrameTiming(presentationTimeUs, releaseTimeNs);
+                }
+            }
         });
         frameGen.setTargetFps(com.minhmc2077.aniclijava.util.Settings.frameGenTargetFps(this));
         frameGen.start();
@@ -448,6 +468,7 @@ public final class PlayerActivity extends BaseActivity {
             frameGen.release();
             frameGen = null;
         }
+        player.setVideoFrameMetadataListener(null);
         player.setVideoSurface(null);
         player.setVideoSurfaceView(frameGenSurface);
     }

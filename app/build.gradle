@@ -31,6 +31,14 @@ def configString = { value ->
 android {
     namespace 'com.minhmc2077.aniclijava'
     compileSdk 37
+    ndkVersion '31.0.16996043-beta1'
+
+    externalNativeBuild {
+        cmake {
+            path 'src/main/cpp/CMakeLists.txt'
+            version '3.22.1'
+        }
+    }
 
     // Fixed debug key so consecutive CI builds are signed identically.
     signingConfigs {
@@ -59,6 +67,12 @@ android {
 
         vectorDrawables {
             useSupportLibrary true
+        }
+
+        externalNativeBuild {
+            cmake {
+                cppFlags '-std=c++20 -Wall -Wextra -Wno-unused-parameter'
+            }
         }
     }
 

@@ -1,0 +1,43 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// Edge-preserving flow smoothing: averages neighbours that share a similar edge strength.
+layout(set = 0, binding = 0) uniform sampler2D flowIn;
+layout(set = 0, binding = 1) uniform sampler2D edgeGuide;
+layout(set = 0, binding = 2, rg16f) uniform writeonly image2D flowOut;
+
+layout(push_constant) uniform PC {
+    ivec2 size;
+    ivec2 pad0;
+    vec4 rect;
+    float timestep;
+    float confidenceThreshold;
+    float maxSearchRange;
+    int flags;
+    float rotation;
+    float pixelAspect;
+    ivec2 pad1;
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.size.x || p.y >= pc.size.y) {
+        return;
+    }
+    vec2 texel = vec2(1.0) / vec2(pc.size);
+    vec2 uv = (vec2(p) + 0.5) * texel;
+    float center_edge = textureLod(edgeGuide, uv, 0.0).r;
+    vec2 sum = vec2(0.0);
+    float weight_sum = 0.0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            vec2 nuv = uv + vec2(float(dx), float(dy)) * texel;
+            float e = textureLod(edgeGuide, nuv, 0.0).r;
+            float w = exp(-abs(e - center_edge) * 12.0) * ((dx == 0 && dy == 0) ? 2.0 : 1.0);
+            sum += textureLod(flowIn, nuv, 0.0).rg * w;
+            weight_sum += w;
+        }
+    }
+    vec2 flow = weight_sum > 0.0 ? sum / weight_sum : textureLod(flowIn, uv, 0.0).rg;
+    imageStore(flowOut, p, vec4(flow, 0.0, 1.0));
+}

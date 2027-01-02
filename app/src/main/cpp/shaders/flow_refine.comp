@@ -1,0 +1,66 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D lumaPrev;
+layout(set = 0, binding = 1) uniform sampler2D lumaNext;
+layout(set = 0, binding = 2) uniform sampler2D edgePrev;
+layout(set = 0, binding = 3) uniform sampler2D edgeNext;
+layout(set = 0, binding = 4) uniform sampler2D flowIn;
+layout(set = 0, binding = 5, rg16f) uniform writeonly image2D flowOut;
+
+layout(push_constant) uniform PC {
+    ivec2 size;
+    ivec2 pad0;
+    vec4 rect;
+    float timestep;
+    float confidenceThreshold;
+    float maxSearchRange;
+    int flags;
+    float rotation;
+    float pixelAspect;
+    ivec2 pad1;
+} pc;
+
+bool inBounds(ivec2 p) {
+    return p.x >= 0 && p.y >= 0 && p.x < pc.size.x && p.y < pc.size.y;
+}
+
+float matchCost(ivec2 p, ivec2 offset, float prev_luma, float prev_edge) {
+    ivec2 q = p + offset;
+    if (!inBounds(q)) {
+        return 1.0;
+    }
+    float next_luma = texelFetch(lumaNext, q, 0).r;
+    float next_edge = texelFetch(edgeNext, q, 0).r;
+    float w = 1.0 + 2.0 * max(prev_edge, next_edge);
+    return w * (abs(prev_luma - next_luma) + 0.5 * abs(prev_edge - next_edge));
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (!inBounds(p)) {
+        return;
+    }
+    float prev_luma = texelFetch(lumaPrev, p, 0).r;
+    float prev_edge = texelFetch(edgePrev, p, 0).r;
+    ivec2 base = ivec2(round(texelFetch(flowIn, p, 0).rg));
+    ivec2 best = base;
+    float best_cost = matchCost(p, base, prev_luma, prev_edge);
+
+    const ivec2 offsets[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
+    for (int i = 0; i < 4; ++i) {
+        ivec2 candidate = base + offsets[i];
+        float cost = matchCost(p, candidate, prev_luma, prev_edge);
+        if (cost < best_cost) {
+            best_cost = cost;
+            best = candidate;
+        }
+    }
+    vec2 result = vec2(best);
+    float range = max(pc.maxSearchRange, 1.0);
+    float len = length(result);
+    if (len > range) {
+        result *= range / len;
+    }
+    imageStore(flowOut, p, vec4(result, 0.0, 1.0));
+}

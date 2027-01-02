@@ -1,0 +1,101 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D lumaPrev;
+layout(set = 0, binding = 1) uniform sampler2D lumaNext;
+layout(set = 0, binding = 2) uniform sampler2D edgePrev;
+layout(set = 0, binding = 3) uniform sampler2D edgeNext;
+
+layout(std430, set = 0, binding = 4) buffer Stats {
+    uint diff_sum;
+    uint diff_count;
+    uint sq_diff_sum;
+    uint edge_diff_sum;
+    uint edge_count;
+    uint hist_prev[16];
+    uint hist_next[16];
+    uint pad[2];
+} stats;
+
+layout(push_constant) uniform PC {
+    ivec2 size;
+    ivec2 pad0;
+    vec4 rect;
+    float timestep;
+    float confidenceThreshold;
+    float maxSearchRange;
+    int flags;
+    float rotation;
+    float pixelAspect;
+    ivec2 pad1;
+} pc;
+
+shared uint s_diff[256];
+shared uint s_sq[256];
+shared uint s_edge[256];
+shared uint s_count;
+shared uint s_hist_prev[16];
+shared uint s_hist_next[16];
+
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    if (tid < 16u) {
+        s_hist_prev[tid] = 0u;
+        s_hist_next[tid] = 0u;
+    }
+    if (tid == 0u) {
+        s_count = 0u;
+    }
+    barrier();
+
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    bool in_bounds = p.x < pc.size.x && p.y < pc.size.y;
+    float lp = 0.0;
+    float ln = 0.0;
+    float ep = 0.0;
+    float en = 0.0;
+    if (in_bounds) {
+        vec2 uv = (vec2(p) + 0.5) / vec2(pc.size);
+        lp = textureLod(lumaPrev, uv, 0.0).r;
+        ln = textureLod(lumaNext, uv, 0.0).r;
+        ep = textureLod(edgePrev, uv, 0.0).r;
+        en = textureLod(edgeNext, uv, 0.0).r;
+    }
+    float d = abs(lp - ln);
+    uint idiff = in_bounds ? uint(round(d * 255.0)) : 0u;
+    uint isq = in_bounds ? uint((float(idiff * idiff)) / 64.0) : 0u;
+    uint iedge = in_bounds ? uint(round(abs(ep - en) * 255.0)) : 0u;
+    uint bin_p = min(uint(lp * 16.0), 15u);
+    uint bin_n = min(uint(ln * 16.0), 15u);
+
+    s_diff[tid] = idiff;
+    s_sq[tid] = isq;
+    s_edge[tid] = iedge;
+    if (in_bounds) {
+        atomicAdd(s_count, 1u);
+        atomicAdd(s_hist_prev[bin_p], 1u);
+        atomicAdd(s_hist_next[bin_n], 1u);
+    }
+    barrier();
+
+    if (tid == 0u) {
+        uint sum_diff = 0u;
+        uint sum_sq = 0u;
+        uint sum_edge = 0u;
+        for (int i = 0; i < 256; ++i) {
+            sum_diff += s_diff[i];
+            sum_sq += s_sq[i];
+            sum_edge += s_edge[i];
+        }
+        uint count = s_count;
+        atomicAdd(stats.diff_sum, sum_diff);
+        atomicAdd(stats.sq_diff_sum, sum_sq);
+        atomicAdd(stats.edge_diff_sum, sum_edge);
+        atomicAdd(stats.edge_count, count);
+        atomicAdd(stats.diff_count, count);
+        for (int i = 0; i < 16; ++i) {
+            atomicAdd(stats.hist_prev[i], s_hist_prev[i]);
+            atomicAdd(stats.hist_next[i], s_hist_next[i]);
+        }
+    }
+}
