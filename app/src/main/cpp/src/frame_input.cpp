@@ -36,8 +36,22 @@ Status HardwareBufferImporter::initialize(VulkanContext* context) {
 }
 
 void HardwareBufferImporter::shutdown() {
+    if (device_ != VK_NULL_HANDLE) {
+        for (auto& entry : cached_samplers_) {
+            if (entry.sampler != VK_NULL_HANDLE) {
+                vkDestroySampler(device_, entry.sampler, nullptr);
+            }
+            if (entry.conversion != VK_NULL_HANDLE && destroyYcbcrConversion_ != nullptr) {
+                destroyYcbcrConversion_(device_, entry.conversion, nullptr);
+            }
+        }
+    }
+    cached_samplers_.clear();
     context_ = nullptr;
     device_ = VK_NULL_HANDLE;
+    getAhbProperties_ = nullptr;
+    createYcbcrConversion_ = nullptr;
+    destroyYcbcrConversion_ = nullptr;
 }
 
 bool HardwareBufferImporter::isYcbcrFormat(VkFormat format) const {
@@ -105,27 +119,90 @@ Status HardwareBufferImporter::import(AHardwareBuffer* buffer, uint32_t width, u
         return Status::BYPASS_UNSUPPORTED_FORMAT;
     }
 
-    VkSamplerYcbcrConversion conversion = VK_NULL_HANDLE;
-    if (needs_ycbcr) {
-        VkExternalFormatANDROID conversion_external{};
-        conversion_external.sType = VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID;
-        conversion_external.externalFormat = format_props.externalFormat;
-        VkSamplerYcbcrConversionCreateInfo conversion_info{};
-        conversion_info.sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO;
-        conversion_info.pNext = use_external_format ? &conversion_external : nullptr;
-        conversion_info.format = use_external_format ? VK_FORMAT_UNDEFINED : format_props.format;
-        conversion_info.ycbcrModel = format_props.suggestedYcbcrModel;
-        conversion_info.ycbcrRange = format_props.suggestedYcbcrRange;
-        conversion_info.components = format_props.samplerYcbcrConversionComponents;
-        conversion_info.xChromaOffset = format_props.suggestedXChromaOffset;
-        conversion_info.yChromaOffset = format_props.suggestedYChromaOffset;
-        conversion_info.chromaFilter = VK_FILTER_LINEAR;
-        conversion_info.forceExplicitReconstruction = VK_FALSE;
-        result = createYcbcrConversion_(device_, &conversion_info, nullptr, &conversion);
-        if (result != VK_SUCCESS) {
-            AHardwareBuffer_release(buffer);
-            return Status::BYPASS_UNSUPPORTED_FORMAT;
+    const VkFormat image_format = use_external_format ? VK_FORMAT_UNDEFINED : format_props.format;
+    CachedSampler* cached = nullptr;
+    for (auto& candidate : cached_samplers_) {
+        if (candidate.format != image_format || candidate.needs_ycbcr != needs_ycbcr) {
+            continue;
         }
+        if (needs_ycbcr) {
+            const VkComponentMapping& a = candidate.components;
+            const VkComponentMapping& b = format_props.samplerYcbcrConversionComponents;
+            if (candidate.external_format != format_props.externalFormat ||
+                candidate.ycbcr_model != format_props.suggestedYcbcrModel ||
+                candidate.ycbcr_range != format_props.suggestedYcbcrRange ||
+                candidate.x_chroma_offset != format_props.suggestedXChromaOffset ||
+                candidate.y_chroma_offset != format_props.suggestedYChromaOffset ||
+                a.r != b.r || a.g != b.g || a.b != b.b || a.a != b.a) {
+                continue;
+            }
+        } else if (candidate.external_format != 0) {
+            continue;
+        }
+        cached = &candidate;
+        break;
+    }
+    if (cached == nullptr) {
+        CachedSampler entry{};
+        entry.format = image_format;
+        entry.external_format = needs_ycbcr ? format_props.externalFormat : 0;
+        entry.needs_ycbcr = needs_ycbcr;
+        VkSamplerYcbcrConversionInfo conversion_info{};
+        if (needs_ycbcr) {
+            entry.ycbcr_model = format_props.suggestedYcbcrModel;
+            entry.ycbcr_range = format_props.suggestedYcbcrRange;
+            entry.components = format_props.samplerYcbcrConversionComponents;
+            entry.x_chroma_offset = format_props.suggestedXChromaOffset;
+            entry.y_chroma_offset = format_props.suggestedYChromaOffset;
+            VkExternalFormatANDROID conversion_external{};
+            conversion_external.sType = VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID;
+            conversion_external.externalFormat = format_props.externalFormat;
+            VkSamplerYcbcrConversionCreateInfo conversion_create{};
+            conversion_create.sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO;
+            conversion_create.pNext = use_external_format ? &conversion_external : nullptr;
+            conversion_create.format = image_format;
+            conversion_create.ycbcrModel = entry.ycbcr_model;
+            conversion_create.ycbcrRange = entry.ycbcr_range;
+            conversion_create.components = entry.components;
+            conversion_create.xChromaOffset = entry.x_chroma_offset;
+            conversion_create.yChromaOffset = entry.y_chroma_offset;
+            conversion_create.chromaFilter = VK_FILTER_LINEAR;
+            conversion_create.forceExplicitReconstruction = VK_FALSE;
+            result = createYcbcrConversion_(device_, &conversion_create, nullptr,
+                                            &entry.conversion);
+            if (result != VK_SUCCESS) {
+                AHardwareBuffer_release(buffer);
+                return Status::BYPASS_UNSUPPORTED_FORMAT;
+            }
+            conversion_info.sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO;
+            conversion_info.conversion = entry.conversion;
+        }
+
+        VkSamplerCreateInfo sampler_info{};
+        sampler_info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        sampler_info.pNext = needs_ycbcr ? &conversion_info : nullptr;
+        sampler_info.magFilter = VK_FILTER_LINEAR;
+        sampler_info.minFilter = VK_FILTER_LINEAR;
+        sampler_info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        sampler_info.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sampler_info.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sampler_info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sampler_info.anisotropyEnable = VK_FALSE;
+        sampler_info.maxAnisotropy = 1.0f;
+        sampler_info.compareEnable = VK_FALSE;
+        sampler_info.compareOp = VK_COMPARE_OP_ALWAYS;
+        sampler_info.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+        sampler_info.unnormalizedCoordinates = VK_FALSE;
+        result = vkCreateSampler(device_, &sampler_info, nullptr, &entry.sampler);
+        if (result != VK_SUCCESS) {
+            if (entry.conversion != VK_NULL_HANDLE) {
+                destroyYcbcrConversion_(device_, entry.conversion, nullptr);
+            }
+            AHardwareBuffer_release(buffer);
+            return Status::ERR_OUT_OF_MEMORY;
+        }
+        cached_samplers_.push_back(entry);
+        cached = &cached_samplers_.back();
     }
 
     VkExternalMemoryImageCreateInfo external_memory{};
@@ -135,7 +212,6 @@ Status HardwareBufferImporter::import(AHardwareBuffer* buffer, uint32_t width, u
     VkExternalFormatANDROID external_format{};
     external_format.sType = VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID;
     external_format.externalFormat = format_props.externalFormat;
-
     VkImageCreateInfo image_info{};
     image_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     image_info.pNext = &external_memory;
@@ -143,7 +219,7 @@ Status HardwareBufferImporter::import(AHardwareBuffer* buffer, uint32_t width, u
         external_memory.pNext = &external_format;
     }
     image_info.imageType = VK_IMAGE_TYPE_2D;
-    image_info.format = use_external_format ? VK_FORMAT_UNDEFINED : format_props.format;
+    image_info.format = image_format;
     image_info.extent = {width, height, 1};
     image_info.mipLevels = 1;
     image_info.arrayLayers = 1;
@@ -152,13 +228,9 @@ Status HardwareBufferImporter::import(AHardwareBuffer* buffer, uint32_t width, u
     image_info.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
     image_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     image_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-
     VkImage image = VK_NULL_HANDLE;
     result = vkCreateImage(device_, &image_info, nullptr, &image);
     if (result != VK_SUCCESS) {
-        if (conversion != VK_NULL_HANDLE) {
-            destroyYcbcrConversion_(device_, conversion, nullptr);
-        }
         AHardwareBuffer_release(buffer);
         return Status::BYPASS_UNSUPPORTED_FORMAT;
     }
@@ -181,9 +253,6 @@ Status HardwareBufferImporter::import(AHardwareBuffer* buffer, uint32_t width, u
     if (memory_type == UINT32_MAX ||
         vkAllocateMemory(device_, &alloc_info, nullptr, &memory) != VK_SUCCESS) {
         vkDestroyImage(device_, image, nullptr);
-        if (conversion != VK_NULL_HANDLE) {
-            destroyYcbcrConversion_(device_, conversion, nullptr);
-        }
         AHardwareBuffer_release(buffer);
         return Status::ERR_OUT_OF_MEMORY;
     }
@@ -191,23 +260,19 @@ Status HardwareBufferImporter::import(AHardwareBuffer* buffer, uint32_t width, u
     if (result != VK_SUCCESS) {
         vkFreeMemory(device_, memory, nullptr);
         vkDestroyImage(device_, image, nullptr);
-        if (conversion != VK_NULL_HANDLE) {
-            destroyYcbcrConversion_(device_, conversion, nullptr);
-        }
         AHardwareBuffer_release(buffer);
         return Status::ERR_OUT_OF_MEMORY;
     }
 
-    VkSamplerYcbcrConversionInfo conversion_info{};
-    conversion_info.sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO;
-    conversion_info.conversion = conversion;
-
+    VkSamplerYcbcrConversionInfo view_conversion_info{};
+    view_conversion_info.sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO;
+    view_conversion_info.conversion = needs_ycbcr ? cached->conversion : VK_NULL_HANDLE;
     VkImageViewCreateInfo view_info{};
     view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    view_info.pNext = needs_ycbcr ? &conversion_info : nullptr;
+    view_info.pNext = needs_ycbcr ? &view_conversion_info : nullptr;
     view_info.image = image;
     view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    view_info.format = use_external_format ? VK_FORMAT_UNDEFINED : format_props.format;
+    view_info.format = image_format;
     view_info.components = {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
                             VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY};
     view_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -220,51 +285,16 @@ Status HardwareBufferImporter::import(AHardwareBuffer* buffer, uint32_t width, u
     if (result != VK_SUCCESS) {
         vkFreeMemory(device_, memory, nullptr);
         vkDestroyImage(device_, image, nullptr);
-        if (conversion != VK_NULL_HANDLE) {
-            destroyYcbcrConversion_(device_, conversion, nullptr);
-        }
         AHardwareBuffer_release(buffer);
         return Status::BYPASS_UNSUPPORTED_FORMAT;
-    }
-
-    VkSamplerCreateInfo sampler_info{};
-    sampler_info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-    sampler_info.pNext = needs_ycbcr ? &conversion_info : nullptr;
-    sampler_info.magFilter = VK_FILTER_LINEAR;
-    sampler_info.minFilter = VK_FILTER_LINEAR;
-    sampler_info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-    sampler_info.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    sampler_info.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    sampler_info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    sampler_info.anisotropyEnable = VK_FALSE;
-    sampler_info.maxAnisotropy = 1.0f;
-    sampler_info.compareEnable = VK_FALSE;
-    sampler_info.compareOp = VK_COMPARE_OP_ALWAYS;
-    sampler_info.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
-    sampler_info.unnormalizedCoordinates = VK_FALSE;
-    VkSampler sampler = VK_NULL_HANDLE;
-    result = vkCreateSampler(device_, &sampler_info, nullptr, &sampler);
-    if (result != VK_SUCCESS) {
-        vkDestroyImageView(device_, view, nullptr);
-        vkFreeMemory(device_, memory, nullptr);
-        vkDestroyImage(device_, image, nullptr);
-        if (conversion != VK_NULL_HANDLE) {
-            destroyYcbcrConversion_(device_, conversion, nullptr);
-        }
-        AHardwareBuffer_release(buffer);
-        return Status::ERR_OUT_OF_MEMORY;
     }
 
     // Transition the imported decoder image once to GENERAL for direct sampling in compute.
     VkCommandBuffer command_buffer = context_->beginSingleTimeCommands();
     if (command_buffer == VK_NULL_HANDLE) {
-        vkDestroySampler(device_, sampler, nullptr);
         vkDestroyImageView(device_, view, nullptr);
         vkFreeMemory(device_, memory, nullptr);
         vkDestroyImage(device_, image, nullptr);
-        if (conversion != VK_NULL_HANDLE) {
-            destroyYcbcrConversion_(device_, conversion, nullptr);
-        }
         AHardwareBuffer_release(buffer);
         return Status::ERR_INVALID_STATE;
     }
@@ -287,13 +317,9 @@ Status HardwareBufferImporter::import(AHardwareBuffer* buffer, uint32_t width, u
                          &barrier);
     Status status = context_->endSingleTimeCommands(command_buffer);
     if (status != Status::OK) {
-        vkDestroySampler(device_, sampler, nullptr);
         vkDestroyImageView(device_, view, nullptr);
         vkFreeMemory(device_, memory, nullptr);
         vkDestroyImage(device_, image, nullptr);
-        if (conversion != VK_NULL_HANDLE) {
-            destroyYcbcrConversion_(device_, conversion, nullptr);
-        }
         AHardwareBuffer_release(buffer);
         return status;
     }
@@ -304,24 +330,19 @@ Status HardwareBufferImporter::import(AHardwareBuffer* buffer, uint32_t width, u
     out.image.view = view;
     out.image.layout = VK_IMAGE_LAYOUT_GENERAL;
     out.image.format = image_info.format;
-    out.image.sampler = sampler;
+    out.image.sampler = cached->sampler;
     out.image.color_space = color_space;
     out.buffer = buffer;
     out.memory = memory;
-    out.conversion = conversion;
     out.width = width;
     out.height = height;
     out.color_space = color_space;
     out.valid = true;
-    out.own_sampler = true;
     return Status::OK;
 }
 
 void HardwareBufferImporter::release(ImportedFrame& frame) {
     if (device_ != VK_NULL_HANDLE) {
-        if (frame.image.sampler != VK_NULL_HANDLE && frame.own_sampler) {
-            vkDestroySampler(device_, frame.image.sampler, nullptr);
-        }
         if (frame.image.view != VK_NULL_HANDLE) {
             vkDestroyImageView(device_, frame.image.view, nullptr);
         }
@@ -330,9 +351,6 @@ void HardwareBufferImporter::release(ImportedFrame& frame) {
         }
         if (frame.memory != VK_NULL_HANDLE) {
             vkFreeMemory(device_, frame.memory, nullptr);
-        }
-        if (frame.conversion != VK_NULL_HANDLE && destroyYcbcrConversion_ != nullptr) {
-            destroyYcbcrConversion_(device_, frame.conversion, nullptr);
         }
     }
 #if defined(__ANDROID__)

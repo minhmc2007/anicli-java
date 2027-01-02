@@ -72,6 +72,7 @@ struct VulkanFrameInterpolator::Impl {
     VkDevice device = VK_NULL_HANDLE;
     VkDescriptorPool descriptor_pool = VK_NULL_HANDLE;
     VkSampler linear_sampler = VK_NULL_HANDLE;
+    VkSampler source_sampler = VK_NULL_HANDLE;
     VkCommandBuffer command_buffer = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
     bool fence_pending = false;
@@ -129,6 +130,19 @@ struct VulkanFrameInterpolator::Impl {
         if (device != VK_NULL_HANDLE) {
             if (p.pipeline != VK_NULL_HANDLE) {
                 vkDestroyPipeline(device, p.pipeline, nullptr);
+            }
+            if (descriptor_pool != VK_NULL_HANDLE) {
+                VkDescriptorSet sets[2]{};
+                uint32_t count = 0;
+                if (p.set != VK_NULL_HANDLE) {
+                    sets[count++] = p.set;
+                }
+                if (p.set_alt != VK_NULL_HANDLE) {
+                    sets[count++] = p.set_alt;
+                }
+                if (count > 0) {
+                    vkFreeDescriptorSets(device, descriptor_pool, count, sets);
+                }
             }
             if (p.pipeline_layout != VK_NULL_HANDLE) {
                 vkDestroyPipelineLayout(device, p.pipeline_layout, nullptr);
@@ -192,6 +206,7 @@ struct VulkanFrameInterpolator::Impl {
                 vkDestroySampler(device, linear_sampler, nullptr);
                 linear_sampler = VK_NULL_HANDLE;
             }
+            source_sampler = VK_NULL_HANDLE;
             if (fence != VK_NULL_HANDLE) {
                 vkDestroyFence(device, fence, nullptr);
                 fence = VK_NULL_HANDLE;
@@ -324,6 +339,46 @@ struct VulkanFrameInterpolator::Impl {
         }
         p.set = sets[0];
         p.set_alt = sets[1];
+        return Status::OK;
+    }
+
+    Status ensureSourcePipelines(VkSampler sampler) {
+        if (sampler == VK_NULL_HANDLE) {
+            return Status::ERR_INVALID_ARGUMENT;
+        }
+        if (source_sampler == sampler && preprocess.pipeline != VK_NULL_HANDLE &&
+            synthesize.pipeline != VK_NULL_HANDLE) {
+            return Status::OK;
+        }
+        destroyPipeline(preprocess);
+        destroyPipeline(synthesize);
+        source_sampler = sampler;
+        const VkDescriptorType s = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        const VkDescriptorType img = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        VkDescriptorSetLayoutBinding preprocess_source = binding(0, s);
+        preprocess_source.pImmutableSamplers = &source_sampler;
+        VkDescriptorSetLayoutBinding synthesize_prev = binding(0, s);
+        synthesize_prev.pImmutableSamplers = &source_sampler;
+        VkDescriptorSetLayoutBinding synthesize_next = binding(1, s);
+        synthesize_next.pImmutableSamplers = &source_sampler;
+        Status status = createPipeline(
+                preprocess, "preprocess",
+                {preprocess_source, binding(1, img), binding(2, img)});
+        if (status != Status::OK) {
+            destroyPipeline(preprocess);
+            source_sampler = VK_NULL_HANDLE;
+            return status;
+        }
+        status = createPipeline(
+                synthesize, "synthesize",
+                {synthesize_prev, synthesize_next, binding(2, s), binding(3, s),
+                 binding(4, s), binding(5, s), binding(6, img)});
+        if (status != Status::OK) {
+            destroyPipeline(preprocess);
+            destroyPipeline(synthesize);
+            source_sampler = VK_NULL_HANDLE;
+            return status;
+        }
         return Status::OK;
     }
 
@@ -609,6 +664,7 @@ Status VulkanFrameInterpolator::configure(const VideoGeometry& geometry,
     };
     VkDescriptorPoolCreateInfo pool_info{};
     pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    pool_info.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
     pool_info.maxSets = 16;
     pool_info.poolSizeCount = 3;
     pool_info.pPoolSizes = pool_sizes;
@@ -701,10 +757,6 @@ Status VulkanFrameInterpolator::configure(const VideoGeometry& geometry,
     const VkDescriptorType buf = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 
     if ((status = impl_->createPipeline(
-                 impl_->preprocess, "preprocess",
-                 {impl_->binding(0, s), impl_->binding(1, img), impl_->binding(2, img)})) !=
-                Status::OK ||
-        (status = impl_->createPipeline(
                  impl_->classify, "classify",
                  {impl_->binding(0, s), impl_->binding(1, s), impl_->binding(2, s),
                   impl_->binding(3, s), impl_->binding(4, buf)})) != Status::OK ||
@@ -724,12 +776,7 @@ Status VulkanFrameInterpolator::configure(const VideoGeometry& geometry,
         (status = impl_->createPipeline(
                  impl_->flow_confidence, "flow_confidence",
                  {impl_->binding(0, s), impl_->binding(1, s), impl_->binding(2, img),
-                  impl_->binding(3, img)})) != Status::OK ||
-        (status = impl_->createPipeline(
-                 impl_->synthesize, "synthesize",
-                 {impl_->binding(0, s), impl_->binding(1, s), impl_->binding(2, s),
-                  impl_->binding(3, s), impl_->binding(4, s), impl_->binding(5, s),
-                  impl_->binding(6, img)})) != Status::OK) {
+                  impl_->binding(3, img)})) != Status::OK) {
         impl_->destroyAll();
         return status;
     }
@@ -749,7 +796,11 @@ Status VulkanFrameInterpolator::preprocessPair(const SourceImage& prev,
         next.width != source_width_ || next.height != source_height_) {
         return Status::BYPASS_GEOMETRY;
     }
-    Status status = impl_->beginCommand();
+    Status status = impl_->ensureSourcePipelines(prev.sampler);
+    if (status != Status::OK) {
+        return status;
+    }
+    status = impl_->beginCommand();
     if (status != Status::OK) {
         return status;
     }
@@ -788,7 +839,11 @@ Status VulkanFrameInterpolator::classifyPair(const SourceImage& prev, const Sour
         return Status::BYPASS_GEOMETRY;
     }
     std::memset(impl_->stats_mapped, 0, sizeof(GpuPairStats));
-    Status status = impl_->beginCommand();
+    Status status = impl_->ensureSourcePipelines(prev.sampler);
+    if (status != Status::OK) {
+        return status;
+    }
+    status = impl_->beginCommand();
     if (status != Status::OK) {
         return status;
     }
@@ -849,7 +904,11 @@ Status VulkanFrameInterpolator::processPair(const SourceImage& prev, const Sourc
     const PushConstants pc = impl_->makePushConstants(geometry_, timestep, flags_bits, false);
     const PushConstants pc_output =
             impl_->makePushConstants(geometry_, timestep, flags_bits, true);
-    Status status = impl_->beginCommand();
+    Status status = impl_->ensureSourcePipelines(prev.sampler);
+    if (status != Status::OK) {
+        return status;
+    }
+    status = impl_->beginCommand();
     if (status != Status::OK) {
         return status;
     }
