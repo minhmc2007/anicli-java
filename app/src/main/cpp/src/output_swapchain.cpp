@@ -141,7 +141,10 @@ Status OutputSwapchain::createSwapchain(uint32_t width, uint32_t height) {
     info.imageArrayLayers = 1;
     info.imageUsage = usage;
     info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    info.preTransform = caps.currentTransform;
+    // Contents are rendered in the surface's logical orientation. Matching
+    // currentTransform makes Android rotate the buffer again by the display
+    // rotation, so present identity and let the compositor handle rotation.
+    info.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     info.presentMode = present_mode;
     info.clipped = VK_TRUE;
