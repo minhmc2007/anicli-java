@@ -582,12 +582,14 @@ Status VulkanFrameInterpolator::configure(const VideoGeometry& geometry,
     if (!geometry.valid()) {
         return Status::BYPASS_GEOMETRY;
     }
-    width_ = geometry.coded_width;
-    height_ = geometry.coded_height;
+    source_width_ = geometry.coded_width;
+    source_height_ = geometry.coded_height;
+    width_ = geometry.visible_width > 0 ? geometry.visible_width : geometry.coded_width;
+    height_ = geometry.visible_height > 0 ? geometry.visible_height : geometry.coded_height;
     if (width_ == 0 || height_ == 0) {
         return Status::BYPASS_GEOMETRY;
     }
-    if (width_ > 7680 || height_ > 4320) {
+    if (width_ > 7680 || height_ > 4320 || source_width_ > 7680 || source_height_ > 4320) {
         return Status::BYPASS_GEOMETRY;
     }
 
@@ -742,8 +744,9 @@ Status VulkanFrameInterpolator::preprocessPair(const SourceImage& prev,
     if (!impl_->configured) {
         return Status::ERR_INVALID_STATE;
     }
-    if (prev.image == VK_NULL_HANDLE || next.image == VK_NULL_HANDLE || prev.width != width_ ||
-        prev.height != height_ || next.width != width_ || next.height != height_) {
+    if (prev.image == VK_NULL_HANDLE || next.image == VK_NULL_HANDLE ||
+        prev.width != source_width_ || prev.height != source_height_ ||
+        next.width != source_width_ || next.height != source_height_) {
         return Status::BYPASS_GEOMETRY;
     }
     Status status = impl_->beginCommand();
@@ -780,8 +783,8 @@ Status VulkanFrameInterpolator::classifyPair(const SourceImage& prev, const Sour
     if (!impl_->configured || prev.image == VK_NULL_HANDLE || next.image == VK_NULL_HANDLE) {
         return Status::ERR_INVALID_STATE;
     }
-    if (prev.width != width_ || prev.height != height_ || next.width != width_ ||
-        next.height != height_) {
+    if (prev.width != source_width_ || prev.height != source_height_ ||
+        next.width != source_width_ || next.height != source_height_) {
         return Status::BYPASS_GEOMETRY;
     }
     std::memset(impl_->stats_mapped, 0, sizeof(GpuPairStats));
@@ -827,8 +830,8 @@ Status VulkanFrameInterpolator::processPair(const SourceImage& prev, const Sourc
     if (!impl_->configured || prev.image == VK_NULL_HANDLE || next.image == VK_NULL_HANDLE) {
         return Status::ERR_INVALID_STATE;
     }
-    if (prev.width != width_ || prev.height != height_ || next.width != width_ ||
-        next.height != height_) {
+    if (prev.width != source_width_ || prev.height != source_height_ ||
+        next.width != source_width_ || next.height != source_height_) {
         return Status::BYPASS_GEOMETRY;
     }
 

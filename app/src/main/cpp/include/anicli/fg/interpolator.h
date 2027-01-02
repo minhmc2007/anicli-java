@@ -66,6 +66,8 @@ private:
     MotionField motion_{};
     uint32_t width_ = 0;
     uint32_t height_ = 0;
+    uint32_t source_width_ = 0;
+    uint32_t source_height_ = 0;
 };
 
 }  // namespace anicli::fg

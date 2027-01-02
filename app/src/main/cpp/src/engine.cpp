@@ -155,6 +155,9 @@ public:
 
         width_ = geometry_.coded_width;
         height_ = geometry_.coded_height;
+        geometry_explicit_ = false;
+        observed_width_ = 0;
+        observed_height_ = 0;
         gate_.setConfig(config_);
         resetPlaybackSession(session_, geometry_, config_);
         state_ = PlaybackState::WaitingForFrames;
@@ -169,53 +172,44 @@ public:
             }
             return Status::BYPASS_GEOMETRY;
         }
-        if (geometry.coded_width == geometry_.coded_width &&
-            geometry.coded_height == geometry_.coded_height &&
-            geometry.visible_width == geometry_.visible_width &&
-            geometry.visible_height == geometry_.visible_height &&
-            geometry.rotation_degrees == geometry_.rotation_degrees &&
-            geometry.surface_width == geometry_.surface_width &&
-            geometry.surface_height == geometry_.surface_height) {
-            return Status::OK;
-        }
         if (state_ == PlaybackState::Released || state_ == PlaybackState::Failed) {
             return Status::ERR_INVALID_STATE;
         }
-        waitForGpuLocked();
-        clearRingLocked();
-        geometry_ = geometry;
-        if (geometry_.surface_width == 0) {
-            geometry_.surface_width = width_ != 0 ? width_ : geometry_.coded_width;
+        VideoGeometry normalized = geometry;
+        if (normalized.visible_width == 0) {
+            normalized.visible_width = normalized.coded_width;
         }
-        if (geometry_.surface_height == 0) {
-            geometry_.surface_height = height_ != 0 ? height_ : geometry_.coded_height;
+        if (normalized.visible_height == 0) {
+            normalized.visible_height = normalized.coded_height;
         }
-        if (geometry_.visible_width == 0) {
-            geometry_.visible_width = geometry_.coded_width;
+        const bool caller_supplied_coded =
+                normalized.coded_width != normalized.visible_width ||
+                normalized.coded_height != normalized.visible_height;
+        if (!caller_supplied_coded && observed_width_ >= normalized.visible_width &&
+            observed_height_ >= normalized.visible_height &&
+            observed_width_ - normalized.visible_width <= 64u &&
+            observed_height_ - normalized.visible_height <= 64u) {
+            // Decoder output buffers include row/column padding (for example 1080 -> 1088).
+            normalized.coded_width = observed_width_;
+            normalized.coded_height = observed_height_;
         }
-        if (geometry_.visible_height == 0) {
-            geometry_.visible_height = geometry_.coded_height;
+        if (normalized.visible_rect.width == 0 || normalized.visible_rect.height == 0 ||
+            !caller_supplied_coded) {
+            normalized.visible_rect = {0, 0, normalized.visible_width,
+                                       normalized.visible_height};
         }
-        Status status = swapchain_.recreate(geometry_.surface_width, geometry_.surface_height);
-        if (status != Status::OK) {
-            state_ = PlaybackState::Failed;
-            return status;
+        if (normalized.coded_width == geometry_.coded_width &&
+            normalized.coded_height == geometry_.coded_height &&
+            normalized.visible_width == geometry_.visible_width &&
+            normalized.visible_height == geometry_.visible_height &&
+            normalized.rotation_degrees == geometry_.rotation_degrees &&
+            normalized.surface_width == geometry_.surface_width &&
+            normalized.surface_height == geometry_.surface_height) {
+            geometry_explicit_ = true;
+            return Status::OK;
         }
-        width_ = geometry_.coded_width;
-        height_ = geometry_.coded_height;
-        if (interpolator_ != nullptr) {
-            status = interpolator_->configure(geometry_, config_);
-            if (status != Status::OK) {
-                state_ = PlaybackState::Failed;
-                return status;
-            }
-        }
-        anchor_ = TimelineAnchor{};
-        gate_.reset();
-        resetPlaybackSession(session_, geometry_, config_);
-        state_ = PlaybackState::WaitingForFrames;
-        pair_classified_ = false;
-        return Status::OK;
+        geometry_explicit_ = true;
+        return applyGeometryLocked(normalized, true);
     }
 
     Status setTargetFps(int fps) override {
@@ -244,10 +238,19 @@ public:
             releaseRawBuffer(buffer.buffer);
             return SubmitResult::DroppedStale;
         }
-        if (buffer.width != width_ || buffer.height != height_) {
-            // Geometry mismatch triggers a clean session reset via setGeometry from Java.
+        if (buffer.width == 0 || buffer.height == 0) {
             releaseRawBuffer(buffer.buffer);
             return SubmitResult::UnsupportedInput;
+        }
+        observed_width_ = buffer.width;
+        observed_height_ = buffer.height;
+        if (buffer.width != width_ || buffer.height != height_) {
+            const Status geometry_status =
+                    ensureBufferGeometryLocked(buffer.width, buffer.height);
+            if (geometry_status != Status::OK) {
+                releaseRawBuffer(buffer.buffer);
+                return SubmitResult::UnsupportedInput;
+            }
         }
 
         const FrameRateDecision decision = gate_.addTimestamp(timing.presentationTimeNs);
@@ -447,6 +450,84 @@ private:
         }
     }
 
+    Status applyGeometryLocked(const VideoGeometry& geometry, bool recreate_swapchain) {
+        waitForGpuLocked();
+        clearRingLocked();
+        geometry_ = geometry;
+        if (geometry_.visible_width == 0) {
+            geometry_.visible_width = geometry_.coded_width;
+        }
+        if (geometry_.visible_height == 0) {
+            geometry_.visible_height = geometry_.coded_height;
+        }
+        if (geometry_.surface_width == 0) {
+            geometry_.surface_width =
+                    surface_width_ != 0 ? surface_width_ : geometry_.coded_width;
+        }
+        if (geometry_.surface_height == 0) {
+            geometry_.surface_height =
+                    surface_height_ != 0 ? surface_height_ : geometry_.coded_height;
+        }
+        if (recreate_swapchain || geometry_.surface_width != surface_width_ ||
+            geometry_.surface_height != surface_height_) {
+            Status status = swapchain_.recreate(geometry_.surface_width,
+                                                geometry_.surface_height);
+            if (status != Status::OK) {
+                state_ = PlaybackState::Failed;
+                return status;
+            }
+            surface_width_ = geometry_.surface_width;
+            surface_height_ = geometry_.surface_height;
+        }
+        width_ = geometry_.coded_width;
+        height_ = geometry_.coded_height;
+        if (interpolator_ != nullptr) {
+            Status status = interpolator_->configure(geometry_, config_);
+            if (status != Status::OK) {
+                state_ = PlaybackState::Failed;
+                return status;
+            }
+        }
+        anchor_ = TimelineAnchor{};
+        gate_.reset();
+        resetPlaybackSession(session_, geometry_, config_);
+        state_ = PlaybackState::WaitingForFrames;
+        pair_classified_ = false;
+        return Status::OK;
+    }
+
+    Status ensureBufferGeometryLocked(uint32_t buffer_width, uint32_t buffer_height) {
+        if (buffer_width == 0 || buffer_height == 0) {
+            return Status::BYPASS_GEOMETRY;
+        }
+        if (buffer_width == width_ && buffer_height == height_) {
+            return Status::OK;
+        }
+        VideoGeometry updated = geometry_;
+        const uint32_t visible_width =
+                geometry_.visible_width != 0 ? geometry_.visible_width : width_;
+        const uint32_t visible_height =
+                geometry_.visible_height != 0 ? geometry_.visible_height : height_;
+        if (!geometry_explicit_) {
+            // The initial geometry came from the output view before the video size was known.
+            updated.coded_width = buffer_width;
+            updated.coded_height = buffer_height;
+            updated.visible_width = buffer_width;
+            updated.visible_height = buffer_height;
+            updated.visible_rect = {0, 0, buffer_width, buffer_height};
+        } else if (buffer_width >= visible_width && buffer_height >= visible_height) {
+            // Accept decoder-aligned buffers and crop to the visible video rectangle.
+            updated.coded_width = buffer_width;
+            updated.coded_height = buffer_height;
+            updated.visible_width = visible_width;
+            updated.visible_height = visible_height;
+            updated.visible_rect = {0, 0, visible_width, visible_height};
+        } else {
+            return Status::BYPASS_GEOMETRY;
+        }
+        return applyGeometryLocked(updated, false);
+    }
+
     Status handleRenderError(Status status) {
         if (status == Status::BYPASS_UNSUPPORTED_FORMAT ||
             status == Status::BYPASS_GEOMETRY) {
@@ -482,6 +563,9 @@ private:
     uint32_t surface_height_ = 0;
     uint32_t width_ = 0;
     uint32_t height_ = 0;
+    uint32_t observed_width_ = 0;
+    uint32_t observed_height_ = 0;
+    bool geometry_explicit_ = false;
     VideoGeometry geometry_{};
     InterpolationConfig config_{};
     PlaybackSession session_{};

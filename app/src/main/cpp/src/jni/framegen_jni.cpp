@@ -23,6 +23,8 @@ struct NativeHandle {
     std::unique_ptr<anicli::fg::FrameGenEngine> engine;
     std::atomic<uint64_t> sequence{0};
     std::once_flag failure_log;
+    std::atomic<bool> accepted_logged{false};
+    std::atomic<bool> unsupported_logged{false};
 };
 
 int64_t nowNs() {
@@ -131,7 +133,13 @@ Java_com_minhmc2077_aniclijava_framegen_FrameGenNative_nativeSetGeometry(
     geometry.rotation_degrees = static_cast<uint32_t>(((rotation_degrees % 360) + 360) % 360);
     geometry.surface_width = geometry.coded_width;
     geometry.surface_height = geometry.coded_height;
-    return statusToInt(handle->engine->setGeometry(geometry));
+    const int status = statusToInt(handle->engine->setGeometry(geometry));
+    if (status != 0) {
+        __android_log_print(ANDROID_LOG_WARN, kTag, "setGeometry %dx%d rot=%d failed: %s",
+                            width, height, rotation_degrees,
+                            anicli::fg::statusName(static_cast<anicli::fg::Status>(status)));
+    }
+    return status;
 }
 
 extern "C" JNIEXPORT jint JNICALL
@@ -164,10 +172,20 @@ Java_com_minhmc2077_aniclijava_framegen_FrameGenNative_nativeSubmitFrame(
     timing.releaseTimeNs = release_time_ns > 0 ? release_time_ns : nowNs();
     timing.sequence = handle->sequence.fetch_add(1, std::memory_order_relaxed) + 1;
     const anicli::fg::SubmitResult result = handle->engine->submitFrame(source, timing);
-    if (result == anicli::fg::SubmitResult::BypassNon24) {
+    if (result == anicli::fg::SubmitResult::Ok) {
+        if (!handle->accepted_logged.exchange(true)) {
+            __android_log_print(ANDROID_LOG_INFO, kTag,
+                                "first input frame accepted %ux%u stride=%u format=%u",
+                                desc.width, desc.height, desc.stride, desc.format);
+        }
+    } else if (result == anicli::fg::SubmitResult::BypassNon24) {
         logOnce(handle, ANDROID_LOG_INFO, "non-24 fps source, bypassing");
     } else if (result == anicli::fg::SubmitResult::UnsupportedInput) {
-        logOnce(handle, ANDROID_LOG_WARN, "unsupported input, bypassing");
+        if (!handle->unsupported_logged.exchange(true)) {
+            __android_log_print(ANDROID_LOG_WARN, kTag,
+                                "unsupported input buffer %ux%u stride=%u format=%u",
+                                desc.width, desc.height, desc.stride, desc.format);
+        }
     }
     return submitToInt(result);
 }
